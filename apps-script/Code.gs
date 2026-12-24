@@ -47,7 +47,7 @@ function sub_(file, folder, kh, sobg, hint) {
   return sub;
 }
 
-const SCRIPT_VERSION = '2026-10-19b';
+const SCRIPT_VERSION = '2026-12-24a';
 // ===== Thư mục MẪU (app đọc mẫu Word từ đây; sửa mẫu ngay trên Drive) =====
 const TPL_FOLDER_NAME = '_MẪU HỢP ĐỒNG & CHỨNG TỪ (app dùng)';
 const TPL_README = 'ĐỌC TRƯỚC KHI SỬA MẪU.txt';
@@ -93,6 +93,142 @@ function tplBytes_(f) {
   return f.getBlob().getBytes();
 }
 
+// ===== File JSON phụ trong thư mục chung (trạng thái báo giá, danh bạ khách, bộ đệm database) =====
+function rootJsonFile_(name) { const it = folder_().getFilesByName(name); while (it.hasNext()) { const f = it.next(); if (!f.isTrashed()) return f; } return null; }
+function readJson_(name, def) { const f = rootJsonFile_(name); if (!f) return def; try { return JSON.parse(f.getBlob().getDataAsString('UTF-8')); } catch (e) { return def; } }
+function writeJson_(name, obj) { const s = JSON.stringify(obj), f = rootJsonFile_(name); if (f) f.setContent(s); else folder_().createFile(name, s, 'application/json'); }
+const ST_FILE = '_trang_thai_bao_gia.json', KH_FILE = '_danh_ba_khach_hang.json', DB_FILE = '_database_sapo_cache.json';
+// Danh sách báo giá ('list') chỉ lấy file .json không bắt đầu bằng "_" (bỏ qua các file phụ trên)
+function isQuote_(f) { return f.getName().charAt(0) !== '_'; }
+
+// ===== Mục 2: số báo giá tự cấp BG-<năm>-<4 số>, tăng dần theo năm =====
+function nextNo_(year) {
+  const props = PropertiesService.getScriptProperties(), key = 'BGNO_' + year;
+  let n = +(props.getProperty(key) || 0);
+  if (!n) {   // lần đầu trong năm: bắt đầu sau số lớn nhất đã có trong kho (tránh trùng)
+    const it = folder_().getFilesByType('application/json'), re = new RegExp('^BG-' + year + '-(\\d{3,})$');
+    while (it.hasNext()) { const m = String(meta_(it.next()).sobg || '').trim().match(re); if (m) n = Math.max(n, +m[1]); }
+  }
+  n += 1; props.setProperty(key, String(n));
+  return 'BG-' + year + '-' + ('000' + n).slice(-4);
+}
+
+// ===== Mục 4: danh bạ khách hàng (dựng từ các báo giá đã lưu) =====
+function khKey_(kh) {
+  const mst = String(kh.mst || '').replace(/[^0-9]/g, '');
+  if (mst.length >= 10) return 'M' + mst;
+  return 'N' + String(kh.ten || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+const KH_FIELDS = ['ten', 'dc', 'mst', 'em', 'sdt'], KH_HD = ['dd', 'cv', 'stk', 'nh'];
+function khUpsert_(book, d, when) {
+  const kh = d.kh || {}, hd = d.hd || {};
+  if (!kh.ten || kh.ten === 'Chưa đặt tên') return;
+  const k = khKey_(kh), old = book[k] || { n: 0 }, o = {};
+  if (old.at && when < old.at) { old.n = (old.n || 0) + 1; book[k] = old; return; }   // bản cũ hơn: chỉ đếm
+  KH_FIELDS.forEach(function (f) { o[f] = String(kh[f] || '').trim() || old[f] || ''; });
+  KH_HD.forEach(function (f) { o[f] = String(hd[f] || '').trim() || old[f] || ''; });
+  o.nv = kh.nv || old.nv || ''; o.at = when; o.n = (old.n || 0) + 1;
+  book[k] = o;
+}
+function khBook_() {
+  let book = readJson_(KH_FILE, null);
+  if (book) return book;
+  book = {};   // lần đầu: quét toàn bộ báo giá đã lưu
+  const it = folder_().getFilesByType('application/json'), files = [];
+  while (it.hasNext()) { const f = it.next(); if (isQuote_(f) && !f.isTrashed()) files.push(f); }
+  files.sort(function (a, b) { return a.getLastUpdated() - b.getLastUpdated(); });
+  files.forEach(function (f) { try { khUpsert_(book, JSON.parse(f.getBlob().getDataAsString('UTF-8')), f.getLastUpdated().getTime()); } catch (e) {} });
+  writeJson_(KH_FILE, book);
+  return book;
+}
+
+// ===== Mục 1: database giá & tồn kho đọc thẳng từ file Excel Sapo mới nhất trên Drive =====
+// Thư mục mặc định: "Sapo - Dữ liệu hằng ngày / 02 Ton kho". Đổi bằng Script Property SAPO_FOLDER_ID.
+// Không bao giờ trả giá vốn ra app.
+const SAPO_FOLDER_DEFAULT = '1_p5r4FsxJzujCgknqh6PfCOsH74IwX7r';
+function xmlUnesc_(s) { return String(s).replace(/&#x([0-9a-f]+);/gi, function (a, h) { return String.fromCharCode(parseInt(h, 16)); }).replace(/&#(\d+);/g, function (a, d) { return String.fromCharCode(+d); }).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&'); }
+function xmlText_(x) { let t = ''; String(x).replace(/<rPh\b[\s\S]*?<\/rPh>/g, '').replace(/<t\b[^>]*>([\s\S]*?)<\/t>/g, function (a, v) { t += v; return a; }); return xmlUnesc_(t); }
+function colIdx_(ref) { let n = 0; for (let i = 0; i < ref.length; i++) n = n * 26 + (ref.charCodeAt(i) - 64); return n - 1; }
+// get(path) → nội dung XML (chuỗi) của 1 phần trong file .xlsx
+function xlsxTable_(get) {
+  const wb = get('xl/workbook.xml'), rels = get('xl/_rels/workbook.xml.rels');
+  let target = 'worksheets/sheet1.xml';
+  const rid = (wb.match(/<sheet\b[^>]*\br:id="([^"]+)"/) || [])[1];
+  if (rid) { const m = rels.match(new RegExp('<Relationship\\b[^>]*\\bId="' + rid + '"[^>]*>')); const t = m && (m[0].match(/Target="([^"]+)"/) || [])[1]; if (t) target = t.replace(/^\/?xl\//, ''); }
+  const sst = []; get('xl/sharedStrings.xml').replace(/<si\b[^>]*>([\s\S]*?)<\/si>/g, function (a, si) { sst.push(xmlText_(si)); return a; });
+  const table = [];
+  get('xl/' + target).replace(/<row\b[^>]*>([\s\S]*?)<\/row>/g, function (a, body) {
+    const r = [];
+    body.replace(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g, function (c, at, inner) {
+      const ref = (at.match(/\br="([A-Z]+)\d+"/) || [])[1]; if (!ref) return c;
+      const t = (at.match(/\bt="(\w+)"/) || [])[1]; let v = '';
+      if (inner) { if (t === 'inlineStr') v = xmlText_(inner); else { const m = inner.match(/<v>([\s\S]*?)<\/v>/); v = m ? m[1] : ''; v = t === 's' ? (sst[+v] || '') : xmlUnesc_(v); } }
+      r[colIdx_(ref)] = v; return c;
+    });
+    table.push(r); return a;
+  });
+  return table;
+}
+function nh_(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().trim(); }
+// Bảng Sapo "Danh sách sản phẩm" → {SKU:{t,g,i,s}}; null nếu không phải file danh sách sản phẩm (thiếu cột SKU / giá bán lẻ)
+function sapoItems_(table) {
+  const h = (table[0] || []).map(nh_), find = function (f) { for (let i = 0; i < h.length; i++) if (h[i] !== undefined && f(h[i])) return i; return -1; };
+  const iS = find(function (x) { return x.indexOf('ma sku') === 0 || x === 'sku'; });
+  const iT = find(function (x) { return x.indexOf('ten san pham') === 0; });
+  const iG = find(function (x) { return x.indexOf('gia ban le') >= 0; });
+  const iI = find(function (x) { return x.indexOf('anh') === 0; });
+  const iK = []; h.forEach(function (x, i) { if (x && /^lc_(hn|q2)_ton kho/.test(x)) iK.push(i); });
+  if (iS < 0 || iG < 0) return null;
+  const num = function (v) { const n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, '')); return isNaN(n) ? 0 : Math.round(n); };
+  const items = {}; let last = '';
+  for (let r = 1; r < table.length; r++) {
+    const c = table[r] || [], sku = String(c[iS] == null ? '' : c[iS]).trim().toUpperCase(); if (!sku) continue;
+    let t = iT >= 0 ? String(c[iT] == null ? '' : c[iT]).trim() : ''; if (t) last = t; else t = last;
+    let s = 0; iK.forEach(function (k) { const v = parseFloat(String(c[k] == null ? '' : c[k])); if (!isNaN(v)) s += Math.trunc(v); });   // tồn lẻ (11,9) → làm tròn xuống
+    items[sku] = { t: t, g: num(c[iG]), i: iI >= 0 ? String(c[iI] || '').trim() : '', s: iK.length ? s : null };
+  }
+  return Object.keys(items).length ? items : null;
+}
+function fileBytes_(f) {
+  if (f.getMimeType() === MimeType.GOOGLE_SHEETS) {
+    const r = UrlFetchApp.fetch('https://docs.google.com/spreadsheets/d/' + f.getId() + '/export?format=xlsx', { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+    if (r.getResponseCode() !== 200) throw new Error('Không xuất được Google Trang tính (' + r.getResponseCode() + ')');
+    return r.getContent();
+  }
+  return f.getBlob().getBytes();
+}
+function xlsxFromBytes_(bytes) {
+  const parts = Utilities.unzip(Utilities.newBlob(bytes, 'application/zip')), map = {};
+  parts.forEach(function (b) { map[b.getName()] = b; });
+  return xlsxTable_(function (n) { return map[n] ? map[n].getDataAsString('UTF-8') : ''; });
+}
+function dateOfFile_(f) {
+  const n = f.getName(); let m = n.match(/(\d{4})[-_.](\d{2})[-_.](\d{2})/);
+  if (m) return m[3] + '/' + m[2] + '/' + m[1];
+  m = n.match(/(\d{2})[-_.](\d{2})[-_.](\d{4})/); if (m) return m[1] + '/' + m[2] + '/' + m[3];
+  return Utilities.formatDate(f.getLastUpdated(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy');
+}
+function sapoDb_(have) {
+  const id = PropertiesService.getScriptProperties().getProperty('SAPO_FOLDER_ID') || SAPO_FOLDER_DEFAULT;
+  let fol; try { fol = DriveApp.getFolderById(id); fol.getName(); } catch (e) { return { ok: false, err: 'Tài khoản công ty chưa mở được thư mục Sapo trên Drive – cần chia sẻ thư mục cho tài khoản này' }; }
+  const files = [], it = fol.getFiles();
+  while (it.hasNext()) { const f = it.next(); const mt = f.getMimeType(); if (!f.isTrashed() && (mt === MimeType.GOOGLE_SHEETS || /spreadsheetml|ms-excel/.test(mt) || /\.xlsx$/i.test(f.getName()))) files.push(f); }
+  if (!files.length) return { ok: false, err: 'Thư mục Sapo chưa có file Excel nào' };
+  files.sort(function (a, b) { return b.getLastUpdated() - a.getLastUpdated(); });
+  const cache = readJson_(DB_FILE, null);
+  for (let i = 0; i < Math.min(files.length, 5); i++) {   // file mới nhất là "Danh sách sản phẩm"; file khác (đơn hàng…) thì xét file kế tiếp
+    const f = files[i], tag = f.getId() + '|' + f.getLastUpdated().getTime();
+    if (cache && cache.tag === tag) return have === tag ? { ok: true, same: true, tag: tag } : { ok: true, tag: tag, date: cache.date, src: cache.src, items: cache.items };
+    if (cache && cache.skip && cache.skip.indexOf(tag) >= 0) continue;
+    let items = null; try { items = sapoItems_(xlsxFromBytes_(fileBytes_(f))); } catch (e) {}
+    if (!items) { const c = cache || {}; c.skip = (c.skip || []).concat([tag]).slice(-20); writeJson_(DB_FILE, c); continue; }
+    const out = { tag: tag, date: dateOfFile_(f), src: f.getName(), items: items };
+    writeJson_(DB_FILE, out);
+    return have === tag ? { ok: true, same: true, tag: tag } : { ok: true, tag: tag, date: out.date, src: out.src, items: items };
+  }
+  return { ok: false, err: 'Không có file "Danh sách sản phẩm" Sapo trong 5 file mới nhất' };
+}
+
 // Mở link /exec trên trình duyệt để kiểm tra nhanh cấu hình
 function doGet() {
   const r = { ok: true, app: 'kho-bao-gia-goc-nha', version: SCRIPT_VERSION, pin_da_dat: !!pin_() };
@@ -109,10 +245,11 @@ function doPost(e) {
   const lock = LockService.getScriptLock();
   try {
     if (req.action === 'list') {
+      const stMap = readJson_(ST_FILE, {});
       const it = folder.getFilesByType('application/json'), list = [];
       while (it.hasNext()) {
-        const f = it.next();
-        list.push({ id: f.getId(), name: f.getName(), updated: f.getLastUpdated().getTime(), meta: meta_(f) });
+        const f = it.next(); if (!isQuote_(f)) continue;
+        list.push({ id: f.getId(), name: f.getName(), updated: f.getLastUpdated().getTime(), meta: meta_(f), st: stMap[f.getId()] || null });
       }
       list.sort(function (a, b) { return b.updated - a.updated; });
       return out_({ ok: true, list: list });
@@ -141,7 +278,29 @@ function doPost(e) {
       }
       const sub = sub_(f, folder, kh.ten || '', kh.sobg || '', req.sub);
       f.setDescription(JSON.stringify({ kh: kh.ten || '', sobg: kh.sobg || '', nv: kh.nv || '', ngay: kh.ngay || '', tong: req.tong || 0, by: req.by || '', sub: sub.getId() }));
+      try { const book = khBook_(); khUpsert_(book, d, Date.now()); writeJson_(KH_FILE, book); } catch (e) {}
+      try { const st = readJson_(ST_FILE, {}); if (!st[f.getId()]) { st[f.getId()] = { st: 'gui', at: Date.now(), by: req.by || '' }; writeJson_(ST_FILE, st); } } catch (e) {}
       return out_({ ok: true, id: f.getId(), sub: sub.getId(), updated: DriveApp.getFileById(f.getId()).getLastUpdated().getTime() });
+    }
+    if (req.action === 'nextno') {
+      lock.waitLock(20000);
+      const y = /^\d{4}$/.test(String(req.year || '')) ? String(req.year) : Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'yyyy');
+      return out_({ ok: true, no: nextNo_(y) });
+    }
+    if (req.action === 'setstatus') {   // trạng thái: gui | tl | chot | mat (+ lý do khi mất)
+      lock.waitLock(20000);
+      if (['gui', 'tl', 'chot', 'mat'].indexOf(req.st) < 0) return out_({ ok: false, err: 'Trạng thái không hợp lệ' });
+      const st = readJson_(ST_FILE, {});
+      st[req.id] = { st: req.st, ly: req.st === 'mat' ? String(req.ly || '') : '', gc: String(req.gc || '').slice(0, 300), at: Date.now(), by: req.by || '' };
+      writeJson_(ST_FILE, st);
+      return out_({ ok: true, st: st[req.id] });
+    }
+    if (req.action === 'customers') {
+      if (!rootJsonFile_(KH_FILE)) lock.waitLock(30000);
+      return out_({ ok: true, list: khBook_() });
+    }
+    if (req.action === 'db') {
+      return out_(sapoDb_(String(req.have || '')));
     }
     if (req.action === 'putfile') {   // lưu/thay 1 file (PDF, Word) vào thư mục con của báo giá
       lock.waitLock(20000);
